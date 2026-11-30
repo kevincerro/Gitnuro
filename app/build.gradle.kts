@@ -11,6 +11,7 @@ plugins {    // Apply the shared build logic from a convention plugin.
     //application
     alias(libs.plugins.compose.compiler)
     alias(libs.plugins.compose)
+    alias(libs.plugins.compose.hot.reload)
     alias(libs.plugins.ksp)
     alias(libs.plugins.kotlinx.serialization)
 }
@@ -118,6 +119,17 @@ enum class OS {
     MAC
 }
 
+// Compose Hot Reload provisions a JetBrains Runtime 21 by default, but the project is compiled for Java 25.
+// Run the hot reload tasks with a JetBrains Runtime matching the project's Java version instead.
+tasks.withType<JavaExec>().matching { it.name.startsWith("hot") }.configureEach {
+    javaLauncher.set(
+        javaToolchains.launcherFor {
+            languageVersion.set(javaLanguageVersion)
+            vendor.set(JvmVendorSpec.JETBRAINS)
+        }
+    )
+}
+
 tasks.test {
     useJUnitPlatform()
     testLogging {
@@ -142,11 +154,26 @@ compose.desktop {
     application {
         mainClass = "com.jetpackduba.gitnuro.MainKt"
 
+        // Run and package with the JetBrains Runtime (like hot reload) instead of the JDK running Gradle: it has fixes
+        // for macOS windows that other OpenJDK builds don't (e.g. mouse events offset after tiling the window)
+        javaHome = javaToolchains.launcherFor {
+            languageVersion.set(javaLanguageVersion)
+            vendor.set(JvmVendorSpec.JETBRAINS)
+        }.get().metadata.installationPath.asFile.absolutePath
+
+        // ProGuard fails on warnings about optional libraries that aren't bundled (logback, log4j, okhttp platforms...)
+        buildTypes.release.proguard {
+            isEnabled.set(false)
+        }
+
         sourceSets.forEach {
             it.java.srcDir(rustGeneratedSource)
         }
 
         nativeDistributions {
+            // Other processes of the same user can't attach to the packaged app's JVM (e.g. to dump its memory)
+            val hardeningJvmArgs = arrayOf("-XX:+DisableAttachMechanism")
+
             includeAllModules = true
             packageName = projectName
             version = projectVersionSimplified
@@ -154,18 +181,26 @@ compose.desktop {
             targetFormats(TargetFormat.Dmg)
 
             windows {
+                jvmArgs(*hardeningJvmArgs)
                 iconFile.set(project.file("../icons/icon.ico"))
+            }
+
+            linux {
+                jvmArgs(*hardeningJvmArgs)
             }
 
             macOS {
                 jvmArgs(
-                    "-Dapple.awt.application.appearance=system"
+                    "-Dapple.awt.application.appearance=system",
+                    *hardeningJvmArgs,
                 )
                 iconFile.set(project.file("../icons/icon.icns"))
                 bundleID = appPackageName
                 signing {
-                    sign.set(true)
-                    identity.set(providers.environmentVariable("SIGNING_IDENTITY"))
+                    // Only sign when an identity is provided, so local builds work without a Developer ID
+                    val signingIdentity = project.providers.environmentVariable("SIGNING_IDENTITY")
+                    sign.set(signingIdentity.map { true }.orElse(false))
+                    identity.set(signingIdentity)
                 }
                 notarization {
                     val providers = project.providers

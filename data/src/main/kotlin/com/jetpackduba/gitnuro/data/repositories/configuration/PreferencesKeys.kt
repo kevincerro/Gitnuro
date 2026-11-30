@@ -6,7 +6,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 
 object PreferencesKeys {
-    val scaleUiPreference get() = floatPreferencesKey("scale_ui")
+    val scaleUiPreference get() = floatPreferencesKey("scale_ui_factor") // "scale_ui" held an absolute density, not a factor of the display's one
     val themePreference get() = stringPreferencesKey("theme")
     val customThemePreference get() = stringPreferencesKey("custom_theme")
     val linesHeightPreference get() = stringPreferencesKey("lines_height")
@@ -26,6 +26,7 @@ object PreferencesKeys {
     val fastForwardMergePreference get() = booleanPreferencesKey("fast_forward_merge")
     val autoStashOnMergePreference get() = booleanPreferencesKey("auto_stash_on_merge")
     val pullWithRebasePreference get() = booleanPreferencesKey("pull_with_rebase")
+    val toolbarPullModePreference get() = stringPreferencesKey("toolbar_pull_mode")
     val pushWithLeasePreference get() = booleanPreferencesKey("push_with_lease")
     val cloneDefaultDirectoryPreference get() = stringPreferencesKey("clone_default_directory")
 

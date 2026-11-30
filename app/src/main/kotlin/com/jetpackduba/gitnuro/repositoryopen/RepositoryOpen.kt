@@ -1,5 +1,8 @@
 package com.jetpackduba.gitnuro.repositoryopen
 
+import androidx.compose.ui.input.key.*
+import com.jetpackduba.gitnuro.ui.PushBehindBanner
+import com.jetpackduba.gitnuro.domain.models.ToolbarPullMode
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
@@ -32,6 +35,7 @@ import com.jetpackduba.gitnuro.ui.*
 import com.jetpackduba.gitnuro.ui.components.BottomInfoBar
 import com.jetpackduba.gitnuro.ui.components.TripleVerticalSplitPanel
 import com.jetpackduba.gitnuro.ui.diff.DiffPane
+import com.jetpackduba.gitnuro.ui.dialogs.ForcePushDialog
 import com.jetpackduba.gitnuro.ui.log.Log
 import com.jetpackduba.gitnuro.ui.status.StatusPane
 import com.jetpackduba.gitnuro.updates.Update
@@ -57,10 +61,27 @@ fun RepositoryOpenPage(
         modifier = Modifier
             .focusRequester(focusRequester)
             .focusable(true)
+            .onKeyEvent {
+                // Arrow keys that the focused component didn't use (text fields do) move the selected changed file,
+                // wherever the focus is
+                when {
+                    it.matchesBinding(KeybindingOption.DOWN) -> repositoryOpenViewModel.moveStatusSelection(1)
+                    it.matchesBinding(KeybindingOption.UP) -> repositoryOpenViewModel.moveStatusSelection(-1)
+                    else -> false
+                }
+            }
             .onPreviewKeyEvent {
                 when {
+                    // Cmd/Ctrl + Option/Alt + F focuses the side panel filter, like GitKraken
+                    it.type == KeyEventType.KeyDown && it.key == Key.F && it.isAltPressed &&
+                            (it.isMetaPressed || it.isCtrlPressed) -> {
+                        repositoryOpenViewModel.requestSidePanelFilterFocus()
+                        true
+                    }
+
                     it.matchesBinding(KeybindingOption.PULL) -> {
-                        repositoryOpenViewModel.pull(PullType.DEFAULT)
+                        // Same as clicking the toolbar's Pull button
+                        repositoryOpenViewModel.runToolbarPull()
                         true
                     }
 
@@ -113,13 +134,40 @@ fun RepositoryOpenPage(
             LocalTabFocusRequester provides focusRequester
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Menu(
+                val pushBehindState by repositoryOpenViewModel.pushBehindState.collectAsState()
+                val toolbarPullMode by repositoryOpenViewModel.toolbarPullMode
+                    .collectAsState(ToolbarPullMode.PULL_FAST_FORWARD_IF_POSSIBLE)
+                val currentPushBehind = pushBehindState
+                var showForcePushConfirmation by remember(currentPushBehind) { mutableStateOf(false) }
+
+                if (currentPushBehind != null && showForcePushConfirmation) {
+                    ForcePushDialog(
+                        localRef = currentPushBehind.localRef,
+                        remoteRef = currentPushBehind.remoteRef,
+                        onDismiss = { showForcePushConfirmation = false },
+                        onConfirm = {
+                            showForcePushConfirmation = false
+                            repositoryOpenViewModel.push(force = true, pushTags = false)
+                        },
+                    )
+                }
+
+                if (currentPushBehind != null) {
+                    PushBehindBanner(
+                        state = currentPushBehind,
+                        pullTitle = when (toolbarPullMode) {
+                            ToolbarPullMode.PULL_FAST_FORWARD_ONLY -> "Pull (fast-forward only)"
+                            ToolbarPullMode.PULL_REBASE -> "Pull (rebase)"
+                            else -> "Pull (fast-forward if possible)"
+                        },
+                        onPull = { repositoryOpenViewModel.pullFromPushBehind() },
+                        onForcePush = { showForcePushConfirmation = true },
+                        onCancel = { repositoryOpenViewModel.dismissPushBehind() },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else Menu(
                     viewModel = repositoryOpenViewModel,
-                    modifier = Modifier
-                        .padding(
-                            vertical = 4.dp
-                        )
-                        .fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth(),
                     onCreateBranch = { onNavigate(Screen.BranchCreate(null)) },
                     onStashWithMessage = { onNavigate(Screen.StashWithMessage) },
                     onOpenAnotherRepository = { onOpenAnotherRepository(it) },
@@ -240,6 +288,12 @@ fun RepoContent(
     }
 }
 
+/**
+ * Minimum width of the right panel (commit details / uncommitted changes) so its content is never cramped.
+ */
+private const val MIN_THIRD_PANE_WIDTH = 380f
+private const val MIN_FIRST_PANE_WIDTH = 150f
+
 @Composable
 fun MainContentView(
     viewModel: RepositoryOpenViewModel,
@@ -267,15 +321,50 @@ fun MainContentView(
         }
     }
 
+    val isRebaseAwaitingInteraction = rebaseInteractiveState is RebaseInteractiveState.AwaitingInteraction
+    val isBlameExpanded = blameState is BlameState.Loaded && !blameState.isMinimized
+
+    // When a diff replaces the graph, the side panel collapses into a rail with a button to go back to the graph
+    val isDiffShown = diffSelected?.entries?.count() == 1 && !isBlameExpanded
+
+    // The user can also collapse the side panel manually into the same rail
+    var isSidePanelCollapsed by remember(viewModel) { mutableStateOf(false) }
+    val showRail = isDiffShown || isSidePanelCollapsed
+
+    // When nothing is selected (e.g. after committing all the changes), hide the right side panel so the log graph
+    // takes the available space. Selecting a commit or the uncommitted changes shows it again.
+    val isThirdPaneHidden = selectedItem is SelectedItem.None && !isRebaseAwaitingInteraction
+
     TripleVerticalSplitPanel(
         modifier = Modifier.fillMaxSize(),
-        firstWidth = if (rebaseInteractiveState is RebaseInteractiveState.AwaitingInteraction) 0f else firstWidth,
-        thirdWidth = thirdWidth,
+        firstWidth = when {
+            isRebaseAwaitingInteraction -> 0f
+            showRail -> SIDE_PANEL_RAIL_WIDTH
+            // Clamp so a width persisted while the rail was shown can't leave the expanded panel unusable
+            else -> firstWidth.coerceAtLeast(MIN_FIRST_PANE_WIDTH)
+        },
+        thirdWidth = if (isThirdPaneHidden) 0f else thirdWidth.coerceAtLeast(MIN_THIRD_PANE_WIDTH),
         first = {
-            SidePanel(
-                viewModel = viewModel,
-                onNavigate = onNavigate,
-            )
+            if (showRail) {
+                SidePanelRail(
+                    viewModel = viewModel,
+                    // With a diff open, the button goes back to the graph. Otherwise it expands the panel again
+                    buttonTooltip = if (isDiffShown) "Back to the graph" else "Expand sidebar",
+                    onButtonClick = {
+                        if (isDiffShown) viewModel.clearDiff() else isSidePanelCollapsed = false
+                    },
+                    onEntryClick = {
+                        isSidePanelCollapsed = false
+                        if (isDiffShown) viewModel.clearDiff()
+                    },
+                )
+            } else {
+                SidePanel(
+                    viewModel = viewModel,
+                    onNavigate = onNavigate,
+                    onCollapse = { isSidePanelCollapsed = true },
+                )
+            }
         },
         second = {
             Box(
@@ -352,36 +441,47 @@ fun MainContentView(
                         commitChangesState = commitChangesState,
                     )
                 } else if (rebaseInteractiveState !is RebaseInteractiveState.AwaitingInteraction) {
+                    val branchesState by viewModel.branchesState.collectAsState()
+
                     StatusPane(
                         statusState = statusState,
+                        currentBranchName = branchesState.currentBranch?.simpleName,
                         onAction = { viewModel.onAction(it) },
+                        onStashWithMessage = { viewModel.stashWithMessage(it) },
                         onBlameFile = { viewModel.blameFile(it) },
-                        onHistoryFile = { viewModel.fileHistory(it) }
+                        onHistoryFile = { viewModel.fileHistory(it) },
+                        selectionMoves = viewModel.statusSelectionMoves,
                     )
                 }
             }
         },
+        // While the rail is shown (collapsed panel or diff open) the splitter must not resize the panel: the drag would
+        // otherwise store and persist the rail width as the panel width, breaking the panel once it is expanded again
         onFirstSizeDragStarted = { currentWidth ->
-            firstWidth = currentWidth
-            viewModel.setFirstPaneWidth(currentWidth)
+            if (!showRail && !isRebaseAwaitingInteraction) {
+                firstWidth = currentWidth.coerceAtLeast(MIN_FIRST_PANE_WIDTH)
+                viewModel.setFirstPaneWidth(firstWidth)
+            }
         },
         onFirstSizeChange = {
             val newWidth = firstWidth + it / density
 
-            if (newWidth > 150 && rebaseInteractiveState !is RebaseInteractiveState.AwaitingInteraction) {
+            if (newWidth > MIN_FIRST_PANE_WIDTH && !isRebaseAwaitingInteraction && !showRail) {
                 firstWidth = newWidth
                 viewModel.setFirstPaneWidth(newWidth)
             }
         },
         onFirstSizeDragStopped = {
-            scope.launch {
-                viewModel.persistFirstPaneWidth()
+            if (!showRail && !isRebaseAwaitingInteraction) {
+                scope.launch {
+                    viewModel.persistFirstPaneWidth()
+                }
             }
         },
         onThirdSizeChange = {
-            val newWidth = thirdWidth - it / density
+            val newWidth = thirdWidth.coerceAtLeast(MIN_THIRD_PANE_WIDTH) - it / density
 
-            if (newWidth > 150) {
+            if (newWidth >= MIN_THIRD_PANE_WIDTH) {
                 thirdWidth = newWidth
                 viewModel.setThirdPaneWidth(newWidth)
             }

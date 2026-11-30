@@ -12,6 +12,7 @@ import com.jetpackduba.gitnuro.common.flows.invert
 import com.jetpackduba.gitnuro.common.printLog
 import com.jetpackduba.gitnuro.domain.TabCoroutineScope
 import com.jetpackduba.gitnuro.domain.errors.Either
+import com.jetpackduba.gitnuro.domain.errors.GenericError
 import com.jetpackduba.gitnuro.domain.errors.okOrNull
 import com.jetpackduba.gitnuro.domain.exceptions.InvalidMessageException
 import com.jetpackduba.gitnuro.domain.extensions.lowercaseContains
@@ -107,12 +108,16 @@ class RepositoryOpenViewModel @Inject constructor(
     private val pullBranchUseCase: PullBranchUseCase,
     private val initializeSubmoduleUseCase: InitializeSubmoduleUseCase,
     private val deleteTagUseCase: DeleteTagUseCase,
+    private val pushTagUseCase: PushTagUseCase,
     private val applyStashUseCase: ApplyStashUseCase,
     private val popStashUseCase: PopStashUseCase,
     private val deleteStashUseCase: DeleteStashUseCase,
     private val startRebaseInteractiveUseCase: StartRebaseInteractiveUseCase,
     private val cherryPickCommitUseCase: CherryPickCommitUseCase,
     private val revertCommitUseCase: RevertCommitUseCase,
+    private val rewordCommitUseCase: RewordCommitUseCase,
+    private val rewriteHistoryUseCase: RewriteHistoryUseCase,
+    private val createTagUseCase: CreateTagUseCase,
     private val abortRebaseUseCase: AbortRebaseUseCase,
     private val appSettings: GlobalSettingsService,
     private val getSummaryFromStatusUseCase: GetSummaryFromStatusUseCase,
@@ -137,6 +142,9 @@ class RepositoryOpenViewModel @Inject constructor(
     private val fetchAllUseCase: FetchAllBranchUseCase,
     private val stashChangesUseCase: StashChangesUseCase,
     private val openRepositoryInTerminalGitAction: OpenRepositoryInTerminalGitAction,
+    private val toolbarGitActions: ToolbarGitActions,
+    private val commitHistoryActions: CommitHistoryActions,
+    private val resetBranchUseCase: ResetBranchUseCase,
 ) : IVerticalSplitPaneConfig by verticalSplitPaneConfig,
     TabViewModel() {
     val completedTasks = repositoryStateRepository.completedTasks
@@ -145,6 +153,29 @@ class RepositoryOpenViewModel @Inject constructor(
         .stateIn(false)
 
     val isPullWithRebaseDefault = settings.pullWithRebase
+    val toolbarPullMode = settings.toolbarPullMode
+
+    fun setToolbarPullMode(mode: ToolbarPullMode) {
+        viewModelScope.launch {
+            settings.setConfiguration(GlobalConfig.ToolbarPull(mode))
+        }
+    }
+
+    /** What the toolbar's Pull button does, depending on the mode chosen in its dropdown */
+    fun runToolbarPull() {
+        viewModelScope.launch {
+            runToolbarPull(toolbarPullMode.first())
+        }
+    }
+
+    fun runToolbarPull(mode: ToolbarPullMode) {
+        when (mode) {
+            ToolbarPullMode.FETCH_ALL -> fetchAll()
+            ToolbarPullMode.PULL_FAST_FORWARD_IF_POSSIBLE -> pull(PullType.MERGE)
+            ToolbarPullMode.PULL_FAST_FORWARD_ONLY -> pull(PullType.FAST_FORWARD_ONLY)
+            ToolbarPullMode.PULL_REBASE -> pull(PullType.REBASE)
+        }
+    }
 
     val lastLoadedTabs = recentRepositoriesRepository
         .recentRepositoriesPaths
@@ -192,20 +223,47 @@ class RepositoryOpenViewModel @Inject constructor(
     val selectedItem: StateFlow<SelectedItem>
         field = MutableStateFlow<SelectedItem>(SelectedItem.UncommittedChanges)
 
+    /** Requests to move the selected changed file: 1 to the next one of its list, -1 to the previous one */
+    val statusSelectionMoves: SharedFlow<Int>
+        field = MutableSharedFlow<Int>(extraBufferCapacity = 16)
+
+    /**
+     * @return false when there is no changed file selected (the key press isn't for the status lists)
+     */
+    fun moveStatusSelection(direction: Int): Boolean {
+        val selection = diffSelected.value as? DiffSelected.UncommittedChanges
+
+        if (selection == null || selection.items.isEmpty()) {
+            return false
+        }
+
+        statusSelectionMoves.tryEmit(direction)
+
+        return true
+    }
+
+    /**
+     * Share of the side panel's height of its blocks (Local, Remote, Stashes, Tags and Submodules) while they are
+     * expanded.
+     * Changed by dragging the edges between them. It's kept here so it isn't lost when the panel is hidden.
+     */
+    val sidePanelBlockWeights = androidx.compose.runtime.mutableStateListOf(1f, 1f, 0.6f, 0.6f, 0.6f)
+
     val isExpandedBranches: StateFlow<Boolean>
         field = MutableStateFlow<Boolean>(true)
 
+    // Like GitKraken: Local and Remote expanded, the sections at the bottom collapsed
     val isExpandedRemotes: StateFlow<Boolean>
-        field = MutableStateFlow<Boolean>(false)
+        field = MutableStateFlow<Boolean>(true)
 
     val isExpandedStashes: StateFlow<Boolean>
-        field = MutableStateFlow<Boolean>(true)
+        field = MutableStateFlow<Boolean>(false)
 
     val isExpandedTags: StateFlow<Boolean>
         field = MutableStateFlow<Boolean>(false)
 
     val isExpandedSubmodules: StateFlow<Boolean>
-        field = MutableStateFlow<Boolean>(true)
+        field = MutableStateFlow<Boolean>(false)
 
     val requestTabFocusFlow: SharedFlow<Unit>
         field = MutableSharedFlow<Unit>()
@@ -399,6 +457,12 @@ class RepositoryOpenViewModel @Inject constructor(
         onAlternateShowAsTree = ::alternateShowAsTree,
         addCloseableView = ::addCloseableView,
         removeCloseableView = ::removeCloseableView,
+        onCommitWithoutRemainingChanges = {
+            // Nothing left to commit: hide the commit side panel and give the space back to the log graph
+            if (selectedItem.value is SelectedItem.UncommittedChanges) {
+                selectedItem.value = SelectedItem.None
+            }
+        },
     )
     private val commitChangesViewModelExtender = commitChangesViewModelExtenderFactory.create(
         viewModelScope,
@@ -414,6 +478,7 @@ class RepositoryOpenViewModel @Inject constructor(
     )
 
     val commitChangesState = commitChangesViewModelExtender.commitChangesState
+    val commitSignature = commitChangesViewModelExtender.commitSignature
 
     val statusState = statusViewModelExtender.statusState
 
@@ -559,7 +624,12 @@ class RepositoryOpenViewModel @Inject constructor(
 
     fun deleteBranch(branch: Branch) = deleteBranchUseCase(branch)
 
-    fun checkoutBranch(branch: Branch) = checkoutBranchUseCase(branch)
+    fun checkoutBranch(branch: Branch) {
+        // Already checked out: nothing to do (it would only refresh everything and show the "switched" card)
+        if (branch.isLocal && branch.isSameBranch(currentBranch.value.data)) return
+
+        checkoutBranchUseCase(branch)
+    }
 
     fun rebaseBranch(branch: Branch) = rebaseBranchUseCase(branch)
 
@@ -579,11 +649,53 @@ class RepositoryOpenViewModel @Inject constructor(
 
     fun pull(pullType: PullType) = pullBranch(pullType)
 
-    fun push(force: Boolean, pushTags: Boolean) = pushBranchUseCase(force, pushTags)
+    /**
+     * Set when a push would be rejected because the remote has commits that the local branch doesn't have.
+     * The UI then asks to pull or force push, like GitKraken.
+     */
+    val pushBehindState: StateFlow<PushBehindState?>
+        field = MutableStateFlow<PushBehindState?>(null)
+
+    fun push(force: Boolean, pushTags: Boolean) {
+        if (force) {
+            pushBehindState.value = null
+            pushBranchUseCase(force = true, pushTags = pushTags)
+            return
+        }
+
+        viewModelScope.launch {
+            val behindState = toolbarGitActions.pushBehindState()
+
+            if (behindState != null) {
+                pushBehindState.value = behindState
+            } else {
+                pushBranchUseCase(force = false, pushTags = pushTags)
+            }
+        }
+    }
+
+    fun dismissPushBehind() {
+        pushBehindState.value = null
+    }
+
+    /** "Pull" option of the push rejected banner: like the toolbar's pull, but never just a fetch */
+    fun pullFromPushBehind() {
+        pushBehindState.value = null
+
+        viewModelScope.launch {
+            when (toolbarPullMode.first()) {
+                ToolbarPullMode.PULL_FAST_FORWARD_ONLY -> pull(PullType.FAST_FORWARD_ONLY)
+                ToolbarPullMode.PULL_REBASE -> pull(PullType.REBASE)
+                else -> pull(PullType.MERGE)
+            }
+        }
+    }
 
     fun fetchAll() = fetchAllUseCase()
 
     fun stash() = stashChangesUseCase(null)
+
+    fun stashWithMessage(message: String) = stashChangesUseCase(message.ifBlank { null })
 
     fun popStash() = popStashUseCase(null)
 
@@ -618,6 +730,7 @@ class RepositoryOpenViewModel @Inject constructor(
     }
 
     fun deleteTag(tag: Tag) = deleteTagUseCase(tag)
+    fun pushTag(tag: Tag) = pushTagUseCase(tag)
     fun selectStash(stash: Commit) {
         selectCommit(stash, isStash = true, scrollToItem = true)
     }
@@ -663,6 +776,46 @@ class RepositoryOpenViewModel @Inject constructor(
     }
 
     val update: StateFlow<Update?> = updatesRepository.hasUpdatesFlow.stateIn(null)
+
+    /** Commits ahead/behind the upstream of each local branch, recomputed when the branches change */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val branchesAheadBehind: StateFlow<Map<String, AheadBehind>> = combine(branchesState, remoteState) { _, _ -> }
+        .mapLatest { toolbarGitActions.branchesAheadBehind() }
+        .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, emptyMap())
+
+    /** Emits when the side panel filter should get the focus (Cmd/Ctrl + Option/Alt + F) */
+    val focusSidePanelFilter: SharedFlow<Unit>
+        field = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    fun requestSidePanelFilterFocus() {
+        focusSidePanelFilter.tryEmit(Unit)
+    }
+
+    /**
+     * What Undo/Redo would do. Recomputed whenever the log is refreshed (after any operation that moves HEAD).
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val undoRedoState: StateFlow<UndoRedoState> = logState
+        .mapLatest { toolbarGitActions.undoRedoState() }
+        .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, UndoRedoState())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val isLfsRepository: StateFlow<Boolean> = logState
+        .mapLatest { toolbarGitActions.isLfsRepository() }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, false)
+
+    fun undo() {
+        undoRedoState.value.undo?.let { toolbarGitActions.undo(it) }
+    }
+
+    fun redo() {
+        undoRedoState.value.redo?.let { toolbarGitActions.redo(it) }
+    }
+
+    fun runLfs(operation: LfsOperation) {
+        toolbarGitActions.runLfs(operation)
+    }
 
     fun blameFile(filePath: String) {
         viewModelScope.launch {
@@ -767,6 +920,7 @@ class RepositoryOpenViewModel @Inject constructor(
             is LogAction.DeleteRemoteBranch -> deleteRemoteBranch(action.branch)
             is LogAction.DeleteStash -> deleteStash(action.commit)
             is LogAction.DeleteTag -> deleteTag(action.tag)
+            is LogAction.PushTag -> pushTag(action.tag)
             is LogAction.Merge -> mergeBranch(action.branch)
             is LogAction.PopStash -> popStash(action.commit)
             is LogAction.PullFromRemoteBranch -> pullFromRemoteBranch(action.branch)
@@ -777,7 +931,92 @@ class RepositoryOpenViewModel @Inject constructor(
             LogAction.UncommittedChangesSelected -> selectUncommittedChanges()
             LogAction.ShowStatusAmending -> selectUncommittedChanges(forceAmend = true)
             is LogAction.SearchValueChange -> onSearchValueChanged(action.filter)
+            is LogAction.ResetToCommit -> resetBranchUseCase(action.commit, action.resetType)
+            is LogAction.CreateWorktree -> commitHistoryActions.createWorktree(action.commit, action.path)
+            is LogAction.EditCommitMessage -> rewordCommitUseCase(action.commit, action.message)
+            is LogAction.DropCommit -> rewriteHistoryUseCase.drop(action.commit)
+            is LogAction.MoveCommit -> rewriteHistoryUseCase.move(action.commit, action.up)
+            is LogAction.CreateAnnotatedTag ->
+                createTagUseCase(action.name, action.commit, action.message)
+
+            is LogAction.PullBranch -> pullBranch(action.branch)
+            is LogAction.PushBranch -> pushBranch(action.branch)
+            is LogAction.FastForwardToCurrent -> fastForwardToCurrent(action.branch)
+            is LogAction.CreateWorktreeFromBranch -> commitHistoryActions.createWorktree(action.branch, action.path)
+            is LogAction.DeleteLocalAndRemoteBranch -> {
+                deleteBranch(action.local)
+                deleteRemoteBranch(action.remote)
+            }
+
+            is LogAction.CreatePatch -> commitHistoryActions.createPatch(action.commit)
+            LogAction.ApplyPatch -> commitHistoryActions.applyPatch()
+            is LogAction.CompareWithWorkingDirectory -> commitHistoryActions.compareWithWorkingDirectory(action.commit)
+            is LogAction.PinBranch -> {
+                repositoryDataRepository.pinnedBranchName = action.branch?.name
+                pinnedBranchName.value = action.branch?.name
+                refreshDataUseCase(DataToRefresh.LOG)
+            }
+
+            is LogAction.SoloBranch -> {
+                repositoryDataRepository.soloBranchName = action.branch?.name
+                soloBranchName.value = action.branch?.name
+                refreshDataUseCase(DataToRefresh.LOG)
+            }
         }
+    }
+
+    /** Full name of the branch pinned to the first lane of the graph, if any */
+    val pinnedBranchName: StateFlow<String?>
+        field = MutableStateFlow<String?>(null)
+
+    /** Full name of the only branch whose history is shown in the graph, if any */
+    val soloBranchName: StateFlow<String?>
+        field = MutableStateFlow<String?>(null)
+
+    private fun isCurrentBranch(branch: Branch): Boolean {
+        return branch.isLocal && branch.isSameBranch(currentBranch.value.data)
+    }
+
+    /**
+     * Pull from a branch's context menu. A branch that isn't checked out can't be merged, so it's only fast-forwarded
+     * to its upstream after fetching (like GitKraken).
+     */
+    private fun pullBranch(branch: Branch) {
+        if (isCurrentBranch(branch)) {
+            pull(PullType.MERGE)
+            return
+        }
+
+        viewModelScope.launch {
+            val upstream = commitHistoryActions.upstreamOf(branch)
+
+            if (upstream == null) {
+                repositoryStateRepository.addCompletedTaskFailed(
+                    TaskType.Pull(null),
+                    GenericError("${branch.simpleName} has no upstream branch to pull from. Set one with \"Set Upstream\"."),
+                    FailureSeverity.HIGH,
+                )
+                return@launch
+            }
+
+            fetchAllUseCase().join()
+            commitHistoryActions.fastForward(branch, upstream, "${branch.simpleName} updated")
+        }
+    }
+
+    private fun pushBranch(branch: Branch) {
+        if (isCurrentBranch(branch)) {
+            push(force = false, pushTags = false)
+        } else {
+            // Through JGit like the rest of remote operations, so it uses the same credentials
+            pushBranchUseCase(force = false, pushTags = false, localBranch = branch)
+        }
+    }
+
+    private fun fastForwardToCurrent(branch: Branch) {
+        val current = currentBranch.value.data ?: return
+
+        commitHistoryActions.fastForward(branch, current.name, "${branch.simpleName} fast-forwarded to ${current.simpleName}")
     }
 
     private fun checkoutTag(tag: Tag) = checkoutCommitUseCase(tag.commitHash)
@@ -1013,9 +1252,14 @@ class RepositoryOpenViewModel @Inject constructor(
 
     fun unstageHunk(diffEntry: DiffEntry, hunk: Hunk) = unstageHunkUseCase(diffEntry, hunk)
 
-    fun stageFile(statusEntry: StatusEntry) = statusStageUseCase(statusEntry)
+    // Through the status actions, so the selection moves to the next file like when staging from the lists
+    fun stageFile(statusEntry: StatusEntry) {
+        statusViewModelExtender.onAction(StatusAction.EntryAction(statusEntry))
+    }
 
-    fun unstageFile(statusEntry: StatusEntry) = statusUnstageUseCase(statusEntry)
+    fun unstageFile(statusEntry: StatusEntry) {
+        statusViewModelExtender.onAction(StatusAction.EntryAction(statusEntry))
+    }
 
     fun cancelDiffRunningJobs() {
         diffJob?.cancel()

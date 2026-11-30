@@ -8,8 +8,10 @@ import com.jetpackduba.gitnuro.common.OS
 import com.jetpackduba.gitnuro.common.currentOs
 import com.jetpackduba.gitnuro.common.extensions.nullIf
 import com.jetpackduba.gitnuro.domain.errors.Either
+import com.jetpackduba.gitnuro.domain.interfaces.IGetWorktreePathGitAction
 import com.jetpackduba.gitnuro.domain.models.*
 import com.jetpackduba.gitnuro.domain.repositories.CloseableView
+import com.jetpackduba.gitnuro.domain.repositories.DataState
 import com.jetpackduba.gitnuro.domain.repositories.RepositoryDataRepository
 import com.jetpackduba.gitnuro.domain.repositories.dataOrNull
 import com.jetpackduba.gitnuro.domain.services.GlobalSettingsService
@@ -19,6 +21,7 @@ import com.jetpackduba.gitnuro.ui.CommitAuthorRequestHolder
 import com.jetpackduba.gitnuro.ui.status.*
 import com.jetpackduba.gitnuro.ui.toUiDataState
 import com.jetpackduba.gitnuro.ui.tree_files.TreeItem
+import com.jetpackduba.gitnuro.ui.tree_files.allDirectoriesOf
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedFactory
 import dagger.assisted.AssistedInject
@@ -43,6 +46,7 @@ class StatusViewModelExtender @AssistedInject constructor(
     private val continueRebaseUseCase: ContinueRebaseUseCase,
     private val skipRebaseUseCase: SkipRebaseUseCase,
     private val doCommitUseCase: DoCommitUseCase,
+    private val pushBranchUseCase: PushBranchUseCase,
     private val getAuthorUseCase: GetAuthorUseCase,
     private val saveAuthorUseCase: SaveAuthorUseCase,
     private val appSettings: GlobalSettingsService,
@@ -52,6 +56,8 @@ class StatusViewModelExtender @AssistedInject constructor(
     private val persistCommitMessageUseCase: PersistCommitMessageUseCase,
     private val repositoryDataRepository: RepositoryDataRepository,
     private val commitAuthorRequestHolder: CommitAuthorRequestHolder,
+    private val statusFileActions: StatusFileActions,
+    private val getWorktreePathGitAction: IGetWorktreePathGitAction,
     @Assisted private val viewModelScope: CoroutineScope,
     @Assisted private val showAsTree: Flow<Boolean>,
     @Assisted private val diffSelected: StateFlow<DiffSelected?>,
@@ -62,6 +68,7 @@ class StatusViewModelExtender @AssistedInject constructor(
     @Assisted private val onAlternateShowAsTree: () -> Unit,
     @Assisted("addCloseableView") private val addCloseableView: (CloseableView) -> Unit,
     @Assisted("removeCloseableView") private val removeCloseableView: (CloseableView) -> Unit,
+    @Assisted private val onCommitWithoutRemainingChanges: (Commit) -> Unit,
 ) : CoroutineScope by viewModelScope {
 
     @AssistedFactory
@@ -77,6 +84,7 @@ class StatusViewModelExtender @AssistedInject constructor(
             onAlternateShowAsTree: () -> Unit,
             @Assisted("addCloseableView") addCloseableView: (CloseableView) -> Unit,
             @Assisted("removeCloseableView") removeCloseableView: (CloseableView) -> Unit,
+            onCommitWithoutRemainingChanges: (Commit) -> Unit,
         ): StatusViewModelExtender
     }
 
@@ -96,13 +104,17 @@ class StatusViewModelExtender @AssistedInject constructor(
         field = MutableStateFlow(TextFieldValue(""))
 
     private val treeContractedDirectories = MutableStateFlow(emptyList<String>())
+    private val sortDescending = MutableStateFlow(false)
 
 
     val swapUncommittedChanges = appSettings.swapStatusPanes
 
-    private val normalCommitMessage = persistedCommitMessageFlow { it.commitMessage }
+    // The draft of a normal commit is only restored once, when the repository is opened. Applying it on every refresh
+    // could bring back the message of the commit that has just been made, right after its field was cleared.
+    private val normalCommitMessage = persistedCommitMessageFlow(restoreOnlyOnce = true) { it.commitMessage }
 
-    private val mergeCommitMessage = persistedCommitMessageFlow { it.mergeMessage }
+    // Git writes the merge message when a merge starts, at any moment
+    private val mergeCommitMessage = persistedCommitMessageFlow(restoreOnlyOnce = false) { it.mergeMessage }
 
     private val commitMessage = combine(
         normalCommitMessage,
@@ -119,12 +131,24 @@ class StatusViewModelExtender @AssistedInject constructor(
     }.stateIn(TextFieldValue(""))
 
 
-    private fun persistedCommitMessageFlow(filter: (PersistedCommitMessage) -> String?): MutableStateFlow<TextFieldValue> {
+    private fun persistedCommitMessageFlow(
+        restoreOnlyOnce: Boolean,
+        filter: (PersistedCommitMessage) -> String?,
+    ): MutableStateFlow<TextFieldValue> {
         val textFlow = MutableStateFlow(TextFieldValue(""))
 
         viewModelScope.launch {
-            repositoryDataRepository
-                .persistedCommitMessage
+            val persistedMessages = if (restoreOnlyOnce) {
+                // Only the first loaded value
+                repositoryDataRepository
+                    .persistedCommitMessage
+                    .filter { it is DataState.Loaded }
+                    .take(1)
+            } else {
+                repositoryDataRepository.persistedCommitMessage
+            }
+
+            persistedMessages
                 .map {
                     it
                         .dataOrNull()
@@ -183,11 +207,17 @@ class StatusViewModelExtender @AssistedInject constructor(
         .stateIn(emptyList())
 
 
+    /**
+     * Working tree of the repository (the selection state holds the .git directory)
+     */
     private val repositoryPath = repositoryDataRepository
         .repositorySelectionState
         .map {
             if (it is RepositorySelectionState.Open) {
-                it.path
+                when (val worktree = getWorktreePathGitAction(it.path)) {
+                    is Either.Ok -> worktree.value
+                    is Either.Err -> it.path
+                }
             } else {
                 null
             }
@@ -200,6 +230,7 @@ class StatusViewModelExtender @AssistedInject constructor(
         showSearchUnstaged,
         searchFilterUnstaged,
         showAsTree,
+        sortDescending,
         treeContractedDirectories,
         swapUncommittedChanges,
         isAmend,
@@ -267,22 +298,81 @@ class StatusViewModelExtender @AssistedInject constructor(
 
     }
 
+    /**
+     * Called right before [entry] leaves its list (it's going to be staged, unstaged or discarded). If it's the only
+     * selected file, the selection moves to the file that follows it (or to the previous one if it's the last), so
+     * its diff takes the place of the one that was being displayed instead of closing the diff.
+     *
+     * It's done before the operation and not when the status changes: by then the diff of the old file has already
+     * failed to load, which closes the diff and clears the selection.
+     */
+    private fun selectNextEntryOf(entry: StatusEntry) {
+        val selection = diffSelected.value as? DiffSelected.UncommittedChanges ?: return
+        val selectedEntry = selection.items.singleOrNull()?.statusEntry ?: return
+
+        if (selection.entryType != entry.entryType || selectedEntry.filePath != entry.filePath) {
+            return
+        }
+
+        val files = statusState.value
+            .getVisibleEntries(entry.entryType)
+            .mapNotNull { (it as? TreeItem.File)?.data }
+
+        val index = files.indexOfFirst { it.filePath == entry.filePath }
+
+        if (index < 0) {
+            return
+        }
+
+        val nextEntry = files.getOrNull(index + 1) ?: files.getOrNull(index - 1) ?: return
+
+        onDiffSelected(
+            DiffSelected.UncommittedChanges(
+                entry.entryType,
+                setOf(DiffType.UncommittedDiff(nextEntry, entry.entryType)),
+            )
+        )
+    }
+
+    /**
+     * Actions over a whole list (stage all, unstage all, discard all) aren't about the selected file: it's
+     * deselected, which also closes its diff.
+     */
+    private fun clearSelection() {
+        val selection = diffSelected.value as? DiffSelected.UncommittedChanges ?: return
+
+        if (selection.items.isNotEmpty()) {
+            onRemoveEntriesFromSelection(selection.items, selection.entryType)
+        }
+    }
+
     fun onAction(action: StatusAction) = when (action) {
         is StatusAction.EntryAction -> {
+            selectNextEntryOf(action.statusEntry)
+
             when (action.statusEntry.entryType) {
                 EntryType.STAGED -> unstage(action.statusEntry)
                 EntryType.UNSTAGED -> stage(action.statusEntry)
             }
         }
 
-        is StatusAction.Reset -> when (action.statusEntry.entryType) {
-            EntryType.STAGED -> discardStaged(listOf(action.statusEntry))
-            EntryType.UNSTAGED -> discardUnstaged(listOf(action.statusEntry))
+        is StatusAction.Reset -> {
+            selectNextEntryOf(action.statusEntry)
+            reset(action.statusEntry)
         }
 
-        is StatusAction.AllEntriesAction -> when (action.entryType) {
-            EntryType.STAGED -> unstageAll()
-            EntryType.UNSTAGED -> stageAll()
+        StatusAction.DiscardAll -> {
+            clearSelection()
+            statusFileActions.discardAll()
+        }
+
+        is StatusAction.AllEntriesAction -> {
+            clearSelection()
+
+            when (action.entryType) {
+                EntryType.STAGED -> unstageAll()
+                EntryType.UNSTAGED -> stageAll()
+            }
         }
 
         is StatusAction.Delete -> deleteFile(action.statusEntry)
@@ -292,6 +382,14 @@ class StatusViewModelExtender @AssistedInject constructor(
         }
 
         is StatusAction.OpenInFolder -> onOpenFileInFolder(action.path)
+        is StatusAction.IgnoreFile -> statusFileActions.ignoreFile(action.statusEntry)
+        is StatusAction.IgnoreExtension -> statusFileActions.ignoreExtension(action.extension)
+        is StatusAction.StashFile -> statusFileActions.stashFile(action.statusEntry)
+        is StatusAction.OpenInDiffTool -> statusFileActions.openInDiffTool(action.statusEntry)
+        is StatusAction.OpenInExternalEditor -> statusFileActions.openInExternalEditor(action.statusEntry)
+        is StatusAction.OpenInDefaultProgram -> statusFileActions.openInDefaultProgram(action.statusEntry)
+        is StatusAction.ShowInFileManager -> statusFileActions.showInFileManager(action.statusEntry)
+        is StatusAction.CreatePatch -> statusFileActions.createPatch(action.statusEntry)
         is StatusAction.SearchFilterChanged -> when (action.entryType) {
             EntryType.STAGED -> onSearchFilterChangedStaged(action.filter)
             EntryType.UNSTAGED -> onSearchFilterChangedUnstaged(action.filter)
@@ -307,6 +405,9 @@ class StatusViewModelExtender @AssistedInject constructor(
         )
 
         StatusAction.ToggleShowAsTree -> onAlternateShowAsTree()
+        StatusAction.ToggleSortOrder -> sortDescending.value = !sortDescending.value
+        StatusAction.ExpandAllDirectories -> treeContractedDirectories.value = emptyList()
+        StatusAction.CollapseAllDirectories -> collapseAllDirectories()
         is StatusAction.TreeDirectoryToggle -> toggleTreeDirectoryVisibility(action.path)
         is StatusAction.DiscardSelected -> when (action.entryType) {
             EntryType.STAGED -> discardSelectedStaged()
@@ -321,7 +422,7 @@ class StatusViewModelExtender @AssistedInject constructor(
         StatusAction.AbortRebase -> abortRebase()
         StatusAction.AddStagedSearchToCloseableView -> addStagedSearchToCloseableView()
         StatusAction.AddUnstagedSearchToCloseableView -> addUnstagedSearchToCloseableView()
-        is StatusAction.Commit -> commit(action.message)
+        is StatusAction.Commit -> commit(action.message, action.pushAfterCommit)
         is StatusAction.ContinueRebase -> continueRebase(action.message)
         StatusAction.ResetRepositoryState -> resetRepoState()
         is StatusAction.SearchFilterToggledStaged -> searchFilterToggledStaged()
@@ -330,6 +431,13 @@ class StatusViewModelExtender @AssistedInject constructor(
         is StatusAction.ToggleAmend -> amend(action.toggle)
         is StatusAction.ToggleAmendRebaseInteractive -> amendRebaseInteractive(action.toggle)
         is StatusAction.UpdateCommitMessage -> updateCommitMessage(action.message)
+    }
+
+    private fun reset(statusEntry: StatusEntry) = when {
+        statusEntry.entryType == EntryType.STAGED -> discardStaged(listOf(statusEntry))
+        // Untracked files have nothing to restore, discarding them means deleting them
+        statusEntry.statusType == StatusType.ADDED -> deleteFile(statusEntry)
+        else -> discardUnstaged(listOf(statusEntry))
     }
 
     fun updateCommitMessage(message: TextFieldValue) {
@@ -566,6 +674,13 @@ class StatusViewModelExtender @AssistedInject constructor(
         removeCloseableView(view)
     }
 
+    private fun collapseAllDirectories() = viewModelScope.launch {
+        val status = repositoryDataRepository.status.first().dataOrNull()
+        val filePaths = (status?.staged.orEmpty() + status?.unstaged.orEmpty()).map { it.filePath }
+
+        treeContractedDirectories.value = allDirectoriesOf(filePaths)
+    }
+
     fun toggleTreeDirectoryVisibility(directoryPath: String) {
         val contractedDirectories = treeContractedDirectories.value
 
@@ -600,15 +715,32 @@ class StatusViewModelExtender @AssistedInject constructor(
     fun amend(isAmend: Boolean) {
         this.isAmend.value = isAmend
 
-        if (this.commitMessage.value.text.isEmpty()) {
-            val previousCommitMessage = this.statusState.value.previousCommitMessage.orEmpty()
+        // Amending loads the summary/description of the commit being amended; unchecking clears them.
+        val newMessage = if (isAmend) {
+            this.statusState.value.previousCommitMessage.orEmpty().trimEnd()
+        } else {
+            ""
+        }
 
-            updateCommitMessage(
-                TextFieldValue(
-                    previousCommitMessage,
-                    selection = TextRange(previousCommitMessage.count())
-                )
+        updateCommitMessage(
+            TextFieldValue(
+                newMessage,
+                selection = TextRange(newMessage.count())
             )
+        )
+    }
+
+    /**
+     * If the summary (first line) is left empty, the description is promoted so its first line becomes the summary.
+     */
+    private fun normalizeCommitMessage(message: String): String {
+        val normalized = message.replace("\r\n", "\n")
+        val lines = normalized.lines()
+
+        return if (lines.firstOrNull().isNullOrBlank()) {
+            lines.dropWhile { it.isBlank() }.joinToString("\n")
+        } else {
+            normalized
         }
     }
 
@@ -616,10 +748,16 @@ class StatusViewModelExtender @AssistedInject constructor(
         isAmendRebaseInteractive.value = isAmend
     }
 
-    fun commit(message: String) = viewModelScope.launch {
+    fun commit(rawMessage: String, pushAfterCommit: Boolean = false) = viewModelScope.launch {
+        val message = normalizeCommitMessage(rawMessage)
         val amend = isAmend.value
 
         val personIdent = getIdentity()
+
+        // Unstaged files are not affected by the commit, so if there are none now, there won't be any uncommitted
+        // changes left after committing. This has to be checked before committing, as the status is refreshed
+        // asynchronously once the commit has finished.
+        val hasUnstagedFiles = statusState.value.hasUnstagedFiles
 
         // If someone clicks on commit before persisting the message (as it has a delay), cancel it.
         val hadOngoingPersistJob = persistMessageJob?.isActive == true
@@ -630,11 +768,19 @@ class StatusViewModelExtender @AssistedInject constructor(
         if (doCommitResult is Either.Ok) {
             updateCommitMessage(TextFieldValue(""))
             isAmend.value = false
+
+            if (pushAfterCommit) {
+                pushBranchUseCase(force = false, pushTags = false)
+            }
+
+            if (!hasUnstagedFiles) {
+                onCommitWithoutRemainingChanges(doCommitResult.value)
+            }
         } else {
             // If committing failed and the message was going to be persisted before the commit, restart the
             // persistence task
             if (hadOngoingPersistJob) {
-                persistMessage(message)
+                persistMessage(rawMessage)
             }
         }
     }
