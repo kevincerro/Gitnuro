@@ -713,15 +713,32 @@ class StatusViewModelExtender @AssistedInject constructor(
     fun amend(isAmend: Boolean) {
         this.isAmend.value = isAmend
 
-        if (this.commitMessage.value.text.isEmpty()) {
-            val previousCommitMessage = this.statusState.value.previousCommitMessage.orEmpty()
+        // Amending loads the summary/description of the commit being amended; unchecking clears them.
+        val newMessage = if (isAmend) {
+            this.statusState.value.previousCommitMessage.orEmpty().trimEnd()
+        } else {
+            ""
+        }
 
-            updateCommitMessage(
-                TextFieldValue(
-                    previousCommitMessage,
-                    selection = TextRange(previousCommitMessage.count())
-                )
+        updateCommitMessage(
+            TextFieldValue(
+                newMessage,
+                selection = TextRange(newMessage.count())
             )
+        )
+    }
+
+    /**
+     * If the summary (first line) is left empty, the description is promoted so its first line becomes the summary.
+     */
+    private fun normalizeCommitMessage(message: String): String {
+        val normalized = message.replace("\r\n", "\n")
+        val lines = normalized.lines()
+
+        return if (lines.firstOrNull().isNullOrBlank()) {
+            lines.dropWhile { it.isBlank() }.joinToString("\n")
+        } else {
+            normalized
         }
     }
 
@@ -729,7 +746,8 @@ class StatusViewModelExtender @AssistedInject constructor(
         isAmendRebaseInteractive.value = isAmend
     }
 
-    fun commit(message: String, pushAfterCommit: Boolean = false) = viewModelScope.launch {
+    fun commit(rawMessage: String, pushAfterCommit: Boolean = false) = viewModelScope.launch {
+        val message = normalizeCommitMessage(rawMessage)
         val amend = isAmend.value
 
         val personIdent = getIdentity()
@@ -751,7 +769,7 @@ class StatusViewModelExtender @AssistedInject constructor(
             // If committing failed and the message was going to be persisted before the commit, restart the
             // persistence task
             if (hadOngoingPersistJob) {
-                persistMessage(message)
+                persistMessage(rawMessage)
             }
         }
     }

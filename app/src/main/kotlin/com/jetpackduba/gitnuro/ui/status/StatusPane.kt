@@ -124,8 +124,8 @@ fun StatusPane(
         onAction(StatusAction.Commit(commitMessage.text, pushAfterCommit))
     }
 
-    val canCommit = commitMessage.text.isNotEmpty() && statusState.hasStagedFiles
-    val canAmend = commitMessage.text.isNotEmpty() && statusState.hasPreviousCommits
+    val canCommit = commitMessage.text.isNotBlank() && statusState.hasStagedFiles
+    val canAmend = commitMessage.text.isNotBlank() && statusState.hasPreviousCommits
 
     val stagedFiles = statusState.getEntriesByEntryType(EntryType.STAGED)
     val unstagedFiles = statusState.getEntriesByEntryType(EntryType.UNSTAGED)
