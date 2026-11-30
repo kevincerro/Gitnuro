@@ -292,6 +292,7 @@ fun RepoContent(
  * Minimum width of the right panel (commit details / uncommitted changes) so its content is never cramped.
  */
 private const val MIN_THIRD_PANE_WIDTH = 380f
+private const val MIN_FIRST_PANE_WIDTH = 150f
 
 @Composable
 fun MainContentView(
@@ -339,7 +340,8 @@ fun MainContentView(
         firstWidth = when {
             isRebaseAwaitingInteraction -> 0f
             showRail -> SIDE_PANEL_RAIL_WIDTH
-            else -> firstWidth
+            // Clamp so a width persisted while the rail was shown can't leave the expanded panel unusable
+            else -> firstWidth.coerceAtLeast(MIN_FIRST_PANE_WIDTH)
         },
         thirdWidth = if (isThirdPaneHidden) 0f else thirdWidth.coerceAtLeast(MIN_THIRD_PANE_WIDTH),
         first = {
@@ -453,21 +455,27 @@ fun MainContentView(
                 }
             }
         },
+        // While the rail is shown (collapsed panel or diff open) the splitter must not resize the panel: the drag would
+        // otherwise store and persist the rail width as the panel width, breaking the panel once it is expanded again
         onFirstSizeDragStarted = { currentWidth ->
-            firstWidth = currentWidth
-            viewModel.setFirstPaneWidth(currentWidth)
+            if (!showRail && !isRebaseAwaitingInteraction) {
+                firstWidth = currentWidth.coerceAtLeast(MIN_FIRST_PANE_WIDTH)
+                viewModel.setFirstPaneWidth(firstWidth)
+            }
         },
         onFirstSizeChange = {
             val newWidth = firstWidth + it / density
 
-            if (newWidth > 150 && !isRebaseAwaitingInteraction && !isDiffShown) {
+            if (newWidth > MIN_FIRST_PANE_WIDTH && !isRebaseAwaitingInteraction && !showRail) {
                 firstWidth = newWidth
                 viewModel.setFirstPaneWidth(newWidth)
             }
         },
         onFirstSizeDragStopped = {
-            scope.launch {
-                viewModel.persistFirstPaneWidth()
+            if (!showRail && !isRebaseAwaitingInteraction) {
+                scope.launch {
+                    viewModel.persistFirstPaneWidth()
+                }
             }
         },
         onThirdSizeChange = {
