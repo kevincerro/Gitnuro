@@ -330,6 +330,10 @@ fun MainContentView(
     var isSidePanelCollapsed by remember(viewModel) { mutableStateOf(false) }
     val showRail = isDiffShown || isSidePanelCollapsed
 
+    // When nothing is selected (e.g. after committing all the changes), hide the right side panel so the log graph
+    // takes the available space. Selecting a commit or the uncommitted changes shows it again.
+    val isThirdPaneHidden = selectedItem is SelectedItem.None && !isRebaseAwaitingInteraction
+
     TripleVerticalSplitPanel(
         modifier = Modifier.fillMaxSize(),
         firstWidth = when {
@@ -337,7 +341,7 @@ fun MainContentView(
             showRail -> SIDE_PANEL_RAIL_WIDTH
             else -> firstWidth
         },
-        thirdWidth = thirdWidth.coerceAtLeast(MIN_THIRD_PANE_WIDTH),
+        thirdWidth = if (isThirdPaneHidden) 0f else thirdWidth.coerceAtLeast(MIN_THIRD_PANE_WIDTH),
         first = {
             if (showRail) {
                 SidePanelRail(

@@ -653,6 +653,9 @@ fun CommitsList(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     var commitDialog by remember { mutableStateOf<CommitDialogRequest?>(null) }
+    val density = LocalDensity.current
+    val graphStartPx = with(density) { refsWidth.toPx() }
+    val graphEndPx = with(density) { (refsWidth + graphWidth).toPx() }
 
     when (val dialog = commitDialog) {
         is CommitDialogRequest.EditMessage -> EditCommitMessageDialog(
@@ -703,11 +706,20 @@ fun CommitsList(
             .fillMaxSize()
             // The underlying composable assigned to the horizontal scroll bar won't be receiving the scroll events
             // because the commits list will consume the events, so this code tries to scroll manually when it detects
-            // horizontal scrolling
+            // horizontal scrolling. Only scroll the graph when the pointer is over the graph (branches flow) column.
             .onPointerEvent(PointerEventType.Scroll) { pointerEvent ->
-                scope.launch {
-                    val xScroll = pointerEvent.changes.map { it.scrollDelta.x }.sum()
-                    horizontalScrollState.scrollBy(xScroll * HORIZONTAL_SCROLL_PIXELS_MULTIPLIER)
+                val pointerX = pointerEvent.changes.firstOrNull()?.position?.x ?: return@onPointerEvent
+
+                if (pointerX < graphStartPx || pointerX > graphEndPx) {
+                    return@onPointerEvent
+                }
+
+                val xScroll = pointerEvent.changes.map { it.scrollDelta.x }.sum()
+
+                if (xScroll != 0f) {
+                    scope.launch {
+                        horizontalScrollState.scrollBy(xScroll * HORIZONTAL_SCROLL_PIXELS_MULTIPLIER)
+                    }
                 }
             },
     ) {
@@ -766,6 +778,7 @@ fun CommitsList(
                 onDeleteRemoteBranch = { onAction(LogAction.DeleteRemoteBranch(it)) },
                 onCheckoutTag = { onAction(LogAction.CheckoutTag(it)) },
                 onDeleteTag = { onAction(LogAction.DeleteTag(it)) },
+                onPushTag = { onAction(LogAction.PushTag(it)) },
                 onPushToRemoteBranch = { onAction(LogAction.PushToRemoteBranch(it)) },
                 onPullFromRemoteBranch = { onAction(LogAction.PullFromRemoteBranch(it)) },
                 onRebaseBranch = { onAction(LogAction.Rebase(it)) },
@@ -1130,6 +1143,7 @@ private fun CommitLine(
     onDeleteRemoteBranch: (Branch) -> Unit,
     onCheckoutTag: (Tag) -> Unit,
     onDeleteTag: (Tag) -> Unit,
+    onPushTag: (Tag) -> Unit,
     onPushToRemoteBranch: (Branch) -> Unit,
     onPullFromRemoteBranch: (Branch) -> Unit,
     onRebaseBranch: (Branch) -> Unit,
@@ -1314,6 +1328,7 @@ private fun CommitLine(
                             is LogRef.TagRef -> tagContextMenuItems(
                                 onCheckoutTag = { onCheckoutTag(ref.tag) },
                                 onDeleteTag = { onDeleteTag(ref.tag) },
+                                onPushTag = { onPushTag(ref.tag) },
                             )
                         }
                     },
