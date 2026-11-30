@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,13 +19,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jetpackduba.gitnuro.app.generated.resources.Res
+import com.jetpackduba.gitnuro.app.generated.resources.chevron_left
+import com.jetpackduba.gitnuro.app.generated.resources.chevron_right
 import com.jetpackduba.gitnuro.app.generated.resources.done
 import com.jetpackduba.gitnuro.extensions.handMouseClickable
 import com.jetpackduba.gitnuro.theme.conflictFile
@@ -33,8 +41,12 @@ import com.jetpackduba.gitnuro.theme.onBackgroundSecondary
 import com.jetpackduba.gitnuro.ui.components.PrimaryButton
 import com.jetpackduba.gitnuro.ui.components.ScrollableLazyColumn
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.painterResource
 import java.io.File
 
@@ -157,24 +169,86 @@ internal fun parseConflictFile(content: String): ConflictFile? {
     )
 }
 
-internal data class OutputLine(val text: String, /** null: common, true: ours, false: theirs */ val fromOurs: Boolean?)
+/**
+ * Output of the file and where each of its lines comes from.
+ */
+internal data class ConflictOutput(
+    val text: String,
+    /** Side of each line of [text]: null for common (or typed by hand) lines, true for ours, false for theirs */
+    val origins: List<Boolean?>,
+    /** For each conflict, the line of [text] where its lines start (the next line when it has none) */
+    val conflictStarts: List<Int>,
+) {
+    /**
+     * Keeps the origins and the conflict positions after the text has been edited by hand: the lines before and after
+     * the edited part keep their side, the edited ones become plain lines.
+     */
+    fun afterEdit(newText: String): ConflictOutput {
+        val oldLines = text.split("\n")
+        val newLines = newText.split("\n")
+        val maxCommon = minOf(oldLines.size, newLines.size)
+
+        var prefix = 0
+        while (prefix < maxCommon && oldLines[prefix] == newLines[prefix]) prefix++
+
+        var suffix = 0
+        while (suffix < maxCommon - prefix && oldLines[oldLines.size - 1 - suffix] == newLines[newLines.size - 1 - suffix]) {
+            suffix++
+        }
+
+        val delta = newLines.size - oldLines.size
+
+        val newOrigins = List(newLines.size) { line ->
+            when {
+                line < prefix -> origins.getOrNull(line)
+                line >= newLines.size - suffix -> origins.getOrNull(line - delta)
+                else -> null
+            }
+        }
+
+        val newStarts = conflictStarts.map { start ->
+            when {
+                start <= prefix -> start
+                start >= oldLines.size - suffix -> start + delta
+                else -> prefix
+            }
+        }
+
+        return ConflictOutput(newText, newOrigins, newStarts)
+    }
+}
 
 /**
  * Result of the file: the common lines and, for each conflict, the chosen lines in the order they were picked.
  */
-internal fun buildConflictOutput(file: ConflictFile, selections: List<ConflictSelection>): List<OutputLine> {
-    return file.segments.flatMap { segment ->
-        when (segment) {
-            is ConflictSegment.Common -> segment.lines.map { OutputLine(it, null) }
-            is ConflictSegment.Conflict -> {
-                selections[segment.index].picks.mapNotNull { pick ->
-                    val lines = if (pick.fromOurs) segment.ours else segment.theirs
+internal fun generateConflictOutput(file: ConflictFile, selections: List<ConflictSelection>): ConflictOutput {
+    val lines = mutableListOf<String>()
+    val origins = mutableListOf<Boolean?>()
+    val conflictStarts = mutableListOf<Int>()
 
-                    lines.getOrNull(pick.lineIndex)?.let { OutputLine(it, pick.fromOurs) }
+    for (segment in file.segments) {
+        when (segment) {
+            is ConflictSegment.Common -> segment.lines.forEach {
+                lines.add(it)
+                origins.add(null)
+            }
+
+            is ConflictSegment.Conflict -> {
+                conflictStarts.add(lines.size)
+
+                selections[segment.index].picks.forEach { pick ->
+                    val sideLines = if (pick.fromOurs) segment.ours else segment.theirs
+
+                    sideLines.getOrNull(pick.lineIndex)?.let {
+                        lines.add(it)
+                        origins.add(pick.fromOurs)
+                    }
                 }
             }
         }
     }
+
+    return ConflictOutput(lines.joinToString("\n"), origins, conflictStarts)
 }
 
 private sealed interface ResolverRow {
@@ -210,7 +284,14 @@ fun ConflictResolver(
 
     // Text of the output. It's generated from the picked lines, and can then be edited by hand
     var output by remember(file) { mutableStateOf(TextFieldValue("")) }
+    var outputMapping by remember(file) { mutableStateOf(ConflictOutput("", emptyList(), emptyList())) }
     var isOutputEdited by remember(file) { mutableStateOf(false) }
+
+    fun regenerateOutput(conflictFile: ConflictFile) {
+        outputMapping = generateConflictOutput(conflictFile, selections.toList())
+        output = TextFieldValue(outputMapping.text)
+        isOutputEdited = false
+    }
 
     LaunchedEffect(file) {
         val loaded = withContext(Dispatchers.IO) {
@@ -232,8 +313,7 @@ fun ConflictResolver(
             ConflictLoadState.NotResolvable
         } else {
             repeat(loaded.conflicts.size) { selections.add(ConflictSelection()) }
-            output = TextFieldValue(generateOutputText(loaded, selections.toList()))
-            isOutputEdited = false
+            regenerateOutput(loaded)
             ConflictLoadState.Loaded(loaded)
         }
     }
@@ -251,17 +331,20 @@ fun ConflictResolver(
                 conflictFile = conflictFile,
                 selections = selections,
                 output = output,
+                outputMapping = outputMapping,
                 isOutputEdited = isOutputEdited,
                 saveError = saveError,
                 onSelectionChange = { conflictIndex, selection ->
                     selections[conflictIndex] = selection
 
                     // The output follows the picked lines: changes made by hand are replaced
-                    output = TextFieldValue(generateOutputText(conflictFile, selections.toList()))
-                    isOutputEdited = false
+                    regenerateOutput(conflictFile)
                 },
                 onOutputChange = { newOutput ->
-                    if (newOutput.text != output.text) isOutputEdited = true
+                    if (newOutput.text != output.text) {
+                        isOutputEdited = true
+                        outputMapping = outputMapping.afterEdit(newOutput.text)
+                    }
                     output = newOutput
                 },
                 onSave = {
@@ -290,15 +373,28 @@ fun ConflictResolver(
     }
 }
 
-private fun generateOutputText(file: ConflictFile, selections: List<ConflictSelection>): String {
-    return buildConflictOutput(file, selections).joinToString("\n") { it.text }
+/** Offset in the text where each of its lines starts */
+private fun lineStartOffsets(text: String): List<Int> {
+    val starts = mutableListOf(0)
+    text.forEachIndexed { index, char -> if (char == '\n') starts.add(index + 1) }
+    return starts
 }
+
+/** Top of a text line (not a wrapped visual line) in the layout; the end of the text when it's past the last line */
+private fun textLineTop(layout: TextLayoutResult, lineStarts: List<Int>, line: Int): Float {
+    val start = lineStarts.getOrNull(line) ?: return layout.size.height.toFloat()
+    return layout.getLineTop(layout.getLineForOffset(start))
+}
+
+/** Lines of context shown above a conflict when jumping to it */
+private const val CONFLICT_CONTEXT_ROWS = 3
 
 @Composable
 private fun ConflictResolverContent(
     conflictFile: ConflictFile,
     selections: List<ConflictSelection>,
     output: TextFieldValue,
+    outputMapping: ConflictOutput,
     isOutputEdited: Boolean,
     saveError: String?,
     onSelectionChange: (conflictIndex: Int, ConflictSelection) -> Unit,
@@ -318,7 +414,67 @@ private fun ConflictResolverContent(
         }
     }
 
+    // Row of the list where each conflict starts
+    val conflictHeaderRows = remember(rows) {
+        rows.mapIndexedNotNull { index, row -> if (row is ResolverRow.ConflictHeader) index else null }
+    }
+
     val pendingConflicts = selections.count { it.isEmpty }
+
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val listState = rememberLazyListState()
+    val outputScrollState = rememberScrollState()
+    var outputLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val outputLineStarts = remember(output.text) { lineStartOffsets(output.text) }
+    var currentConflict by remember { mutableStateOf(0) }
+
+    val outputPaddingTop = 6.dp
+
+    suspend fun scrollToConflict(conflictIndex: Int, animate: Boolean) {
+        val headerRow = conflictHeaderRows.getOrNull(conflictIndex) ?: return
+        val listTarget = (headerRow - CONFLICT_CONTEXT_ROWS).coerceAtLeast(0)
+
+        val layout = outputLayout
+        val startLine = outputMapping.conflictStarts.getOrNull(conflictIndex)
+
+        // Both panes move at the same time
+        coroutineScope {
+            launch {
+                if (animate) listState.animateScrollToItem(listTarget) else listState.scrollToItem(listTarget)
+            }
+
+            if (layout != null && startLine != null) {
+                launch {
+                    // A few lines of context above the conflict
+                    val contextPx = with(density) { (48.dp - outputPaddingTop).toPx() }
+                    val outputTarget = (textLineTop(layout, outputLineStarts, startLine) - contextPx)
+                        .toInt()
+                        .coerceIn(0, outputScrollState.maxValue)
+
+                    if (animate) {
+                        outputScrollState.animateScrollTo(outputTarget)
+                    } else {
+                        outputScrollState.scrollTo(outputTarget)
+                    }
+                }
+            }
+        }
+    }
+
+    fun goToConflict(conflictIndex: Int) {
+        currentConflict = conflictIndex.coerceIn(0, conflictFile.conflicts.lastIndex)
+        scope.launch { scrollToConflict(currentConflict, animate = true) }
+    }
+
+    // Open the file at its first conflict, once the output has been laid out
+    LaunchedEffect(conflictFile) {
+        currentConflict = 0
+        scrollToConflict(0, animate = false)
+        snapshotFlow { outputLayout }.filterNotNull().first()
+        withFrameNanos { }
+        scrollToConflict(0, animate = false)
+    }
 
     fun isSideSelected(conflict: ConflictSegment.Conflict, fromOurs: Boolean): Boolean {
         val lines = if (fromOurs) conflict.ours else conflict.theirs
@@ -357,7 +513,12 @@ private fun ConflictResolverContent(
                 modifier = Modifier.weight(1f),
             )
 
-            VerticalDivider()
+            ConflictPager(
+                current = currentConflict,
+                total = conflictFile.conflicts.size,
+                onPrevious = { goToConflict(currentConflict - 1) },
+                onNext = { goToConflict(currentConflict + 1) },
+            )
 
             SideTitle(
                 title = "Incoming",
@@ -374,6 +535,7 @@ private fun ConflictResolverContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
+            state = listState,
         ) {
             itemsIndexed(rows) { _, row ->
                 when (row) {
@@ -384,12 +546,14 @@ private fun ConflictResolverContent(
 
                     is ResolverRow.ConflictHeader -> {
                         val conflict = row.conflict
+                        val isCurrent = conflict.index == currentConflict
 
                         SplitRow(
                             left = {
                                 ConflictSideHeader(
                                     text = "Conflict ${conflict.index + 1} of ${conflictFile.conflicts.size}",
                                     color = oursColor,
+                                    isCurrent = isCurrent,
                                     checked = isSideSelected(conflict, fromOurs = true),
                                     onToggle = {
                                         setSide(conflict, fromOurs = true, !isSideSelected(conflict, fromOurs = true))
@@ -400,6 +564,7 @@ private fun ConflictResolverContent(
                                 ConflictSideHeader(
                                     text = "Conflict ${conflict.index + 1} of ${conflictFile.conflicts.size}",
                                     color = theirsColor,
+                                    isCurrent = isCurrent,
                                     checked = isSideSelected(conflict, fromOurs = false),
                                     onToggle = {
                                         setSide(conflict, fromOurs = false, !isSideSelected(conflict, fromOurs = false))
@@ -484,7 +649,7 @@ private fun ConflictResolverContent(
             )
         }
 
-        val outputScrollState = rememberScrollState()
+        val emptyConflictColor = MaterialTheme.colors.onBackgroundSecondary
 
         Box(
             modifier = Modifier
@@ -494,6 +659,7 @@ private fun ConflictResolverContent(
             BasicTextField(
                 value = output,
                 onValueChange = onOutputChange,
+                onTextLayout = { outputLayout = it },
                 textStyle = MaterialTheme.typography.body2.copy(
                     fontFamily = monoTypography(),
                     color = MaterialTheme.colors.onBackground,
@@ -502,7 +668,50 @@ private fun ConflictResolverContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(outputScrollState)
-                    .padding(horizontal = 24.dp, vertical = 6.dp),
+                    // Each line takes the color of the side it comes from
+                    .drawBehind {
+                        val layout = outputLayout ?: return@drawBehind
+                        // The layout of a previous text, until the new one is measured
+                        if (layout.layoutInput.text.length != output.text.length) return@drawBehind
+
+                        val top = outputPaddingTop.toPx()
+                        val barWidth = 3.dp.toPx()
+
+                        outputLineStarts.forEachIndexed { line, start ->
+                            val fromOurs = outputMapping.origins.getOrNull(line) ?: return@forEachIndexed
+                            val end = outputLineStarts.getOrNull(line + 1)?.minus(1) ?: output.text.length
+                            val lineTop = top + layout.getLineTop(layout.getLineForOffset(start))
+                            val lineBottom = top + layout.getLineBottom(layout.getLineForOffset(end))
+                            val color = if (fromOurs) oursColor else theirsColor
+
+                            drawRect(
+                                color = color.copy(alpha = 0.18f),
+                                topLeft = Offset(0f, lineTop),
+                                size = Size(size.width, lineBottom - lineTop),
+                            )
+                            drawRect(
+                                color = color,
+                                topLeft = Offset(0f, lineTop),
+                                size = Size(barWidth, lineBottom - lineTop),
+                            )
+                        }
+
+                        // Conflicts without lines picked: a mark where their lines would go
+                        val markHeight = 2.dp.toPx()
+
+                        outputMapping.conflictStarts.forEachIndexed { conflictIndex, startLine ->
+                            if (selections.getOrNull(conflictIndex)?.isEmpty != true) return@forEachIndexed
+
+                            val y = top + textLineTop(layout, outputLineStarts, startLine)
+
+                            drawRect(
+                                color = emptyConflictColor.copy(alpha = if (conflictIndex == currentConflict) 0.9f else 0.5f),
+                                topLeft = Offset(0f, y - markHeight / 2),
+                                size = Size(size.width, markHeight),
+                            )
+                        }
+                    }
+                    .padding(horizontal = 24.dp, vertical = outputPaddingTop),
             )
 
             VerticalScrollbar(
@@ -581,16 +790,56 @@ private fun SideTitle(
 }
 
 @Composable
+private fun ConflictPager(
+    current: Int,
+    total: Int,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PagerArrow(icon = Res.drawable.chevron_left, enabled = current > 0, onClick = onPrevious)
+
+        Text(
+            text = "${current + 1}/$total",
+            style = MaterialTheme.typography.body2,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colors.onBackground,
+            modifier = Modifier.padding(horizontal = 6.dp),
+        )
+
+        PagerArrow(icon = Res.drawable.chevron_right, enabled = current < total - 1, onClick = onNext)
+    }
+}
+
+@Composable
+private fun PagerArrow(icon: DrawableResource, enabled: Boolean, onClick: () -> Unit) {
+    Icon(
+        painter = painterResource(icon),
+        contentDescription = null,
+        tint = MaterialTheme.colors.onBackground.copy(alpha = if (enabled) 1f else 0.3f),
+        modifier = Modifier
+            .size(22.dp)
+            .clip(RoundedCornerShape(3.dp))
+            .handMouseClickable(enabled = enabled, onClick = onClick)
+            .padding(2.dp),
+    )
+}
+
+@Composable
 private fun ConflictSideHeader(
     text: String,
     color: Color,
+    isCurrent: Boolean,
     checked: Boolean,
     onToggle: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .background(color.copy(alpha = 0.3f))
+            .background(color.copy(alpha = if (isCurrent) 0.45f else 0.3f))
             .handMouseClickable(onClick = onToggle)
             .padding(horizontal = 12.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
